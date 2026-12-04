@@ -1,0 +1,103 @@
+import { createServerFn } from "@tanstack/react-start";
+import { z } from "zod";
+
+import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+
+import {
+  criarAcessoNoServidor,
+  editarAcessoNoServidor,
+  excluirAcessoNoServidor,
+} from "./equipe.server";
+
+// Simplificado: limpa espaços, coloca em minúsculo e troca espaços internos por ponto
+function limparUsuarioSimples(val: string) {
+  return val
+    .trim()
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "") // remove acentos
+    .replace(/\s+/g, ".") // troca espaço por ponto
+    .replace(/[^a-z0-9._@-]/g, ""); // remove caracteres inválidos sem dar erro
+}
+
+const nome = z.string().trim().min(2, "O nome precisa ter pelo menos 2 letras.").max(120);
+const papel = z.enum(["admin", "prof"], {
+  errorMap: () => ({ message: "Perfil inválido. Escolha Admin ou Professor." }),
+});
+const senha = z.string().min(4, "A senha precisa ter no mínimo 4 caracteres.").max(72);
+const usuarioNovo = z
+  .string()
+  .transform(limparUsuarioSimples)
+  .pipe(z.string().min(2, "O usuário precisa ter pelo menos 2 caracteres."));
+
+type ClienteDoUsuario = {
+  rpc: (
+    fn: "has_role",
+    args: { _user_id: string; _role: "admin" },
+  ) => PromiseLike<{ data: boolean | null; error: unknown }>;
+};
+
+async function exigirCoordenacao(supabase: ClienteDoUsuario, userId: string) {
+  const { data, error } = await supabase.rpc("has_role", { _user_id: userId, _role: "admin" });
+  if (error || data !== true) {
+    throw new Error("Sem permissão: apenas administradores podem gerenciar acessos.");
+  }
+}
+
+export const criarAcesso = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d) => {
+    const parsed = z.object({ nome, usuario: usuarioNovo, senha, papel }).safeParse(d);
+    if (!parsed.success) {
+      throw new Error(parsed.error.issues[0]?.message || "Dados inválidos no formulário.");
+    }
+    return parsed.data;
+  })
+  .handler(async ({ data, context }) => {
+    try {
+      await exigirCoordenacao(context.supabase, context.userId);
+      return await criarAcessoNoServidor(data);
+    } catch (err: any) {
+      // Repassa a mensagem real do erro em vez de deixar estourar erro genérico
+      throw new Error(err?.message || "Erro interno ao criar acesso no servidor.");
+    }
+  });
+
+export const editarAcesso = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d) => {
+    const parsed = z
+      .object({
+        id: z.string().uuid(),
+        nome,
+        usuario: z.string().transform(limparUsuarioSimples).pipe(z.string().min(2).max(254)),
+        senha: senha.or(z.literal("")),
+        papel,
+      })
+      .safeParse(d);
+
+    if (!parsed.success) {
+      throw new Error(parsed.error.issues[0]?.message || "Dados inválidos para edição.");
+    }
+    return parsed.data;
+  })
+  .handler(async ({ data, context }) => {
+    try {
+      await exigirCoordenacao(context.supabase, context.userId);
+      return await editarAcessoNoServidor(context.userId, data);
+    } catch (err: any) {
+      throw new Error(err?.message || "Erro interno ao editar acesso.");
+    }
+  });
+
+export const excluirAcesso = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d) => z.object({ id: z.string().uuid() }).parse(d))
+  .handler(async ({ data, context }) => {
+    try {
+      await exigirCoordenacao(context.supabase, context.userId);
+      return await excluirAcessoNoServidor(context.userId, data.id);
+    } catch (err: any) {
+      throw new Error(err?.message || "Erro interno ao excluir acesso.");
+    }
+  });
